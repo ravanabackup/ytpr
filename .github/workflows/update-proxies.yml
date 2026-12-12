@@ -1,0 +1,165 @@
+name: Update Working Proxies
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch-and-test-proxies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch, test, and stream working proxies to TXT
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OUT_FILE="working_proxies.txt"
+          : > "$OUT_FILE"
+
+          TEST_URL="https://www.youtube.com/generate_204"
+          CONNECT_TIMEOUT=4
+          MAX_TIME=9
+          BATCH_SIZE=30
+
+          declare -A SOURCES=(
+            ["YouTube proxies|http"]="https://raw.githubusercontent.com/morawskidotmy/youtube-proxies/main/youtube-proxies.txt"
+            ["Proxifly|http"]="https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/all/data.txt"
+            ["TheSpeedX HTTP|http"]="https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"
+            ["TheSpeedX SOCKS4|socks4"]="https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks4.txt"
+            ["TheSpeedX SOCKS5|socks5"]="https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt"
+            ["monosans HTTP|http"]="https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt"
+            ["monosans SOCKS4|socks4"]="https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks4.txt"
+            ["monosans SOCKS5|socks5"]="https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"
+          )
+
+          RAW_LIST="$(mktemp)"
+          UNIQUE_LIST="$(mktemp)"
+          trap 'rm -f "$RAW_LIST" "$UNIQUE_LIST"' EXIT
+
+          echo "[1/2] Downloading proxy lists..."
+          for key in "${!SOURCES[@]}"; do
+            IFS='|' read -r label default_scheme <<< "$key"
+            url="${SOURCES[$key]}"
+
+            if body="$(curl -fsSL --max-time 25 "$url" 2>/dev/null)"; then
+              count=0
+              while IFS= read -r line; do
+                line="${line//$'\r'/}"
+                line="$(echo "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+                [[ -z "$line" || "$line" == \#* || "$line" == \;* ]] && continue
+
+                entry="${line%%[[:space:]]*}"
+                if [[ "$entry" =~ ^((https?|socks4|socks5)://)?(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+):([0-9]{1,5})$ ]]; then
+                  scheme="${BASH_REMATCH[2]:-$default_scheme}"
+                  host="${BASH_REMATCH[3]}"
+                  port="${BASH_REMATCH[4]}"
+                  if (( port >= 1 && port <= 65535 )); then
+                    printf '%s://%s:%s\n' "${scheme,,}" "$host" "$port" >> "$RAW_LIST"
+                    ((count++)) || true
+                  fi
+                fi
+              done <<< "$body"
+              echo "  $label: parsed $count entries"
+            else
+              echo "::warning::Failed to download $label ($url)"
+            fi
+          done
+
+          sort -u "$RAW_LIST" | shuf > "$UNIQUE_LIST"
+          TOTAL="$(wc -l < "$UNIQUE_LIST" | tr -d ' ')"
+
+          if [[ "$TOTAL" -eq 0 ]]; then
+            echo "::error::No proxies collected."
+            exit 1
+          fi
+
+          echo "Collected $TOTAL unique proxies."
+          echo "[2/2] Testing proxies and writing passing ones live to $OUT_FILE..."
+
+          declare -A SEEN_PASSED=()
+          WORKING=0
+          TESTED=0
+
+          test_one_proxy() {
+            local proxy="$1"
+            local curl_proxy="$proxy"
+
+            if [[ "$curl_proxy" == socks5://* ]]; then
+              curl_proxy="socks5h://${curl_proxy#socks5://}"
+            elif [[ "$curl_proxy" == socks4://* ]]; then
+              curl_proxy="socks4a://${curl_proxy#socks4://}"
+            fi
+
+            if curl --fail --location --silent \
+              --connect-timeout "$CONNECT_TIMEOUT" \
+              --max-time "$MAX_TIME" \
+              --proxy "$curl_proxy" \
+              --output /dev/null \
+              "$TEST_URL" >/dev/null 2>&1; then
+              printf '%s\n' "$proxy"
+            fi
+          }
+
+          while IFS= read -r -u 3 proxy; do
+            batch+=("$proxy")
+            if (( ${#batch[@]} == BATCH_SIZE )); then
+              for p in "${batch[@]}"; do
+                test_one_proxy "$p" &
+              done
+              while IFS= read -r passed_proxy; do
+                if [[ -n "$passed_proxy" && -z "${SEEN_PASSED[$passed_proxy]+x}" ]]; then
+                  SEEN_PASSED["$passed_proxy"]=1
+                  printf '%s\n' "$passed_proxy" >> "$OUT_FILE"
+                  ((WORKING++)) || true
+                  echo "  [PASS] $passed_proxy (total working: $WORKING)"
+                fi
+              done < <(wait; true)
+
+              TESTED=$((TESTED + ${#batch[@]}))
+              echo "Progress: $TESTED/$TOTAL tested | Working: $WORKING"
+              batch=()
+            fi
+          done 3< "$UNIQUE_LIST"
+
+          if (( ${#batch[@]} > 0 )); then
+            for p in "${batch[@]}"; do
+              test_one_proxy "$p" &
+            done
+            while IFS= read -r passed_proxy; do
+              if [[ -n "$passed_proxy" && -z "${SEEN_PASSED[$passed_proxy]+x}" ]]; then
+                SEEN_PASSED["$passed_proxy"]=1
+                printf '%s\n' "$passed_proxy" >> "$OUT_FILE"
+                ((WORKING++)) || true
+                echo "  [PASS] $passed_proxy (total working: $WORKING)"
+              fi
+            done < <(wait; true)
+
+            TESTED=$((TESTED + ${#batch[@]}))
+            echo "Progress: $TESTED/$TOTAL tested | Working: $WORKING"
+          fi
+
+          echo "Finished. Tested: $TESTED | Working written to $OUT_FILE: $WORKING"
+
+      - name: Commit and push updated working_proxies.txt
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add working_proxies.txt
+
+          if git diff --cached --quiet; then
+            echo "No changes to working_proxies.txt; skipping commit."
+            exit 0
+          fi
+
+          git commit -m "Update working_proxies.txt ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+          git push
