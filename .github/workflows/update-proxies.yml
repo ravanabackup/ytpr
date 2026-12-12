@@ -43,7 +43,8 @@ jobs:
 
           RAW_LIST="$(mktemp)"
           UNIQUE_LIST="$(mktemp)"
-          trap 'rm -f "$RAW_LIST" "$UNIQUE_LIST"' EXIT
+          PASS_LOG="$(mktemp)"
+          trap 'rm -f "$RAW_LIST" "$UNIQUE_LIST" "$PASS_LOG"' EXIT
 
           echo "[1/2] Downloading proxy lists..."
           for key in "${!SOURCES[@]}"; do
@@ -105,35 +106,20 @@ jobs:
               --proxy "$curl_proxy" \
               --output /dev/null \
               "$TEST_URL" >/dev/null 2>&1; then
-              printf '%s\n' "$proxy"
+              printf '%s\n' "$proxy" >> "$PASS_LOG"
             fi
           }
 
-          while IFS= read -r -u 3 proxy; do
-            batch+=("$proxy")
-            if (( ${#batch[@]} == BATCH_SIZE )); then
-              for p in "${batch[@]}"; do
-                test_one_proxy "$p" &
-              done
-              while IFS= read -r passed_proxy; do
-                if [[ -n "$passed_proxy" && -z "${SEEN_PASSED[$passed_proxy]+x}" ]]; then
-                  SEEN_PASSED["$passed_proxy"]=1
-                  printf '%s\n' "$passed_proxy" >> "$OUT_FILE"
-                  ((WORKING++)) || true
-                  echo "  [PASS] $passed_proxy (total working: $WORKING)"
-                fi
-              done < <(wait; true)
+          flush_batch() {
+            local batch_count="${#batch[@]}"
+            (( batch_count == 0 )) && return 0
 
-              TESTED=$((TESTED + ${#batch[@]}))
-              echo "Progress: $TESTED/$TOTAL tested | Working: $WORKING"
-              batch=()
-            fi
-          done 3< "$UNIQUE_LIST"
-
-          if (( ${#batch[@]} > 0 )); then
+            : > "$PASS_LOG"
             for p in "${batch[@]}"; do
               test_one_proxy "$p" &
             done
+            wait || true
+
             while IFS= read -r passed_proxy; do
               if [[ -n "$passed_proxy" && -z "${SEEN_PASSED[$passed_proxy]+x}" ]]; then
                 SEEN_PASSED["$passed_proxy"]=1
@@ -141,11 +127,22 @@ jobs:
                 ((WORKING++)) || true
                 echo "  [PASS] $passed_proxy (total working: $WORKING)"
               fi
-            done < <(wait; true)
+            done < "$PASS_LOG"
 
-            TESTED=$((TESTED + ${#batch[@]}))
+            TESTED=$((TESTED + batch_count))
             echo "Progress: $TESTED/$TOTAL tested | Working: $WORKING"
-          fi
+            batch=()
+          }
+
+          batch=()
+          while IFS= read -r -u 3 proxy; do
+            batch+=("$proxy")
+            if (( ${#batch[@]} == BATCH_SIZE )); then
+              flush_batch
+            fi
+          done 3< "$UNIQUE_LIST"
+
+          flush_batch
 
           echo "Finished. Tested: $TESTED | Working written to $OUT_FILE: $WORKING"
 
