@@ -11,13 +11,13 @@ permissions:
 jobs:
   fetch-and-test-proxies:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Fetch, test, and stream working proxies to TXT
+      - name: Fetch, split into 10 batches, and test concurrently
         shell: bash
         run: |
           set -euo pipefail
@@ -28,7 +28,9 @@ jobs:
           TEST_URL="https://www.youtube.com/generate_204"
           CONNECT_TIMEOUT=4
           MAX_TIME=9
-          BATCH_SIZE=30
+          NUM_BATCHES=10
+          # Parallel curl workers inside EACH of the 10 batches (10 * 5 = 50 total concurrent curls)
+          PARALLEL_PER_BATCH=5
 
           declare -A SOURCES=(
             ["YouTube proxies|http"]="https://raw.githubusercontent.com/morawskidotmy/youtube-proxies/main/youtube-proxies.txt"
@@ -41,12 +43,13 @@ jobs:
             ["monosans SOCKS5|socks5"]="https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt"
           )
 
-          RAW_LIST="$(mktemp)"
-          UNIQUE_LIST="$(mktemp)"
-          PASS_LOG="$(mktemp)"
-          trap 'rm -f "$RAW_LIST" "$UNIQUE_LIST" "$PASS_LOG"' EXIT
+          WORK_DIR="$(mktemp -d)"
+          RAW_LIST="$WORK_DIR/raw.txt"
+          UNIQUE_LIST="$WORK_DIR/unique.txt"
+          LOCK_FILE="$WORK_DIR/write.lock"
+          trap 'rm -rf "$WORK_DIR"' EXIT
 
-          echo "[1/2] Downloading proxy lists..."
+          echo "[1/3] Downloading proxy lists..."
           for key in "${!SOURCES[@]}"; do
             IFS='|' read -r label default_scheme <<< "$key"
             url="${SOURCES[$key]}"
@@ -75,23 +78,34 @@ jobs:
             fi
           done
 
-          sort -u "$RAW_LIST" | shuf > "$UNIQUE_LIST"
-          TOTAL="$(wc -l < "$UNIQUE_LIST" | tr -d ' ')"
-
-          if [[ "$TOTAL" -eq 0 ]]; then
+          if [[ ! -s "$RAW_LIST" ]]; then
             echo "::error::No proxies collected."
             exit 1
           fi
 
-          echo "Collected $TOTAL unique proxies."
-          echo "[2/2] Testing proxies and writing passing ones live to $OUT_FILE..."
+          sort -u "$RAW_LIST" | shuf > "$UNIQUE_LIST"
+          TOTAL="$(wc -l < "$UNIQUE_LIST" | tr -d ' ')"
 
-          declare -A SEEN_PASSED=()
-          WORKING=0
-          TESTED=0
+          echo
+          echo "[2/3] Total unique proxies: $TOTAL"
+          echo "Splitting into $NUM_BATCHES batches..."
+
+          ACTUAL_BATCHES="$NUM_BATCHES"
+          if (( TOTAL < NUM_BATCHES )); then
+            ACTUAL_BATCHES="$TOTAL"
+          fi
+
+          split -n "l/$ACTUAL_BATCHES" -d --additional-suffix=.txt "$UNIQUE_LIST" "$WORK_DIR/batch_"
+
+          for f in "$WORK_DIR"/batch_*.txt; do
+            bname="$(basename "$f" .txt)"
+            bcount="$(wc -l < "$f" | tr -d ' ')"
+            echo "  $bname: $bcount proxies"
+          done
 
           test_one_proxy() {
-            local proxy="$1"
+            local batch_id="$1"
+            local proxy="$2"
             local curl_proxy="$proxy"
 
             if [[ "$curl_proxy" == socks5://* ]]; then
@@ -106,45 +120,72 @@ jobs:
               --proxy "$curl_proxy" \
               --output /dev/null \
               "$TEST_URL" >/dev/null 2>&1; then
-              printf '%s\n' "$proxy" >> "$PASS_LOG"
+              (
+                flock -x 200
+                if ! grep -Fxq "$proxy" "$OUT_FILE"; then
+                  printf '%s\n' "$proxy" >> "$OUT_FILE"
+                  total_now="$(wc -l < "$OUT_FILE" | tr -d ' ')"
+                  echo "  [PASS][$batch_id] $proxy (total working: $total_now)"
+                fi
+              ) 200>"$LOCK_FILE"
             fi
           }
 
-          flush_batch() {
-            local batch_count="${#batch[@]}"
-            (( batch_count == 0 )) && return 0
+          run_batch_worker() {
+            local batch_id="$1"
+            local batch_file="$2"
+            local btotal
+            btotal="$(wc -l < "$batch_file" | tr -d ' ')"
+            local btested=0
+            local sub_batch=()
 
-            : > "$PASS_LOG"
-            for p in "${batch[@]}"; do
-              test_one_proxy "$p" &
-            done
-            wait || true
+            while IFS= read -r -u 3 proxy; do
+              [[ -z "$proxy" ]] && continue
+              sub_batch+=("$proxy")
 
-            while IFS= read -r passed_proxy; do
-              if [[ -n "$passed_proxy" && -z "${SEEN_PASSED[$passed_proxy]+x}" ]]; then
-                SEEN_PASSED["$passed_proxy"]=1
-                printf '%s\n' "$passed_proxy" >> "$OUT_FILE"
-                ((WORKING++)) || true
-                echo "  [PASS] $passed_proxy (total working: $WORKING)"
+              if (( ${#sub_batch[@]} == PARALLEL_PER_BATCH )); then
+                for p in "${sub_batch[@]}"; do
+                  test_one_proxy "$batch_id" "$p" &
+                done
+                wait || true
+                btested=$((btested + ${#sub_batch[@]}))
+                sub_batch=()
+
+                if (( btested % 250 == 0 || btested == btotal )); then
+                  echo "  [$batch_id] Progress: $btested/$btotal"
+                fi
               fi
-            done < "$PASS_LOG"
+            done 3< "$batch_file"
 
-            TESTED=$((TESTED + batch_count))
-            echo "Progress: $TESTED/$TOTAL tested | Working: $WORKING"
-            batch=()
+            if (( ${#sub_batch[@]} > 0 )); then
+              for p in "${sub_batch[@]}"; do
+                test_one_proxy "$batch_id" "$p" &
+              done
+              wait || true
+              btested=$((btested + ${#sub_batch[@]}))
+              echo "  [$batch_id] Progress: $btested/$btotal"
+            fi
+
+            echo "  [$batch_id] Completed ($btested/$btotal)."
           }
 
-          batch=()
-          while IFS= read -r -u 3 proxy; do
-            batch+=("$proxy")
-            if (( ${#batch[@]} == BATCH_SIZE )); then
-              flush_batch
-            fi
-          done 3< "$UNIQUE_LIST"
+          echo
+          echo "[3/3] Starting all $ACTUAL_BATCHES batches simultaneously..."
 
-          flush_batch
+          idx=1
+          for batch_file in "$WORK_DIR"/batch_*.txt; do
+            batch_label="$(printf 'Batch-%02d' "$idx")"
+            run_batch_worker "$batch_label" "$batch_file" &
+            ((idx++)) || true
+          done
 
-          echo "Finished. Tested: $TESTED | Working written to $OUT_FILE: $WORKING"
+          wait || true
+
+          FINAL_WORKING="$(wc -l < "$OUT_FILE" | tr -d ' ')"
+          echo
+          echo "All $ACTUAL_BATCHES batches finished."
+          echo "Total proxies tested : $TOTAL"
+          echo "Total working proxies: $FINAL_WORKING"
 
       - name: Commit and push updated working_proxies.txt
         run: |
